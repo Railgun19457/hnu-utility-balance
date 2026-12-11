@@ -85,7 +85,7 @@ class User:
     """用户信息（``/applet/getWxUser`` 的 ``user``、``/applet/getUser``、``/applet/getLeftMoney``）。"""
 
     id: Optional[int] = None
-    open_id: str = ""
+    open_id: str = field(default="", repr=False)
     nick_name: str = ""
     real_name: str = ""
     tel: str = ""
@@ -311,7 +311,7 @@ class BuyOrder:
     """水控充值订单（``/applet/getBuyInfo``）。"""
 
     id: Optional[int] = None
-    open_id: str = ""
+    open_id: str = field(default="", repr=False)
     pay_money: Optional[float] = None
     create_time: str = ""
     order_id: str = ""
@@ -355,7 +355,7 @@ class ConsumeRecord:
     """扫码 / 蓝牙用水消费记录（``/applet/getConsumeInfo``、``/applet/getLastConsume``）。"""
 
     id: Optional[int] = None
-    open_id: str = ""
+    open_id: str = field(default="", repr=False)
     before_price: Optional[float] = None
     end_price: Optional[float] = None
     cons_price: Optional[float] = None

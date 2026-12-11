@@ -29,8 +29,11 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Optional, Union
 
 import httpx
@@ -64,6 +67,31 @@ from .models import (
 __all__ = ["BaseClient", "HnuUtilityClient", "AsyncHnuUtilityClient"]
 
 _Num = Union[int, float]
+_in_hnu_request: ContextVar[bool] = ContextVar("_in_hnu_request", default=False)
+
+
+def _redacted_url(url: httpx.URL) -> httpx.URL:
+    for key in url.params:
+        if key.casefold() in {"openid", "sign"}:
+            url = url.copy_remove_param(key)
+    return url
+
+
+def _redact_httpx_log(record: logging.LogRecord) -> bool:
+    if _in_hnu_request.get() and isinstance(record.args, tuple):
+        record.args = tuple(_redacted_url(arg) if isinstance(arg, httpx.URL) else arg for arg in record.args)
+    return True
+
+
+@contextmanager
+def _redact_request_logs() -> Iterator[None]:
+    # HTTPX uses a shared logger. Limit redaction to this request's execution context.
+    logging.getLogger("httpx").addFilter(_redact_httpx_log)
+    token = _in_hnu_request.set(True)
+    try:
+        yield
+    finally:
+        _in_hnu_request.reset(token)
 
 
 class BaseClient:
@@ -153,7 +181,10 @@ class BaseClient:
 
     @staticmethod
     def _network_error(exc: httpx.HTTPError) -> HnuNetworkError:
-        url = str(exc.request.url) if exc.request is not None else None
+        try:
+            url = str(_redacted_url(exc.request.url))
+        except RuntimeError:  # HTTPX errors raised without a request
+            url = None
         return HnuNetworkError(f"请求失败：{exc}", url=url)
 
     @staticmethod
@@ -369,10 +400,9 @@ class HnuUtilityClient(_EndpointMixin, BaseClient):
             self._owns_client = False
         else:
             if transport is None:
-                transport = httpx.HTTPTransport(retries=self.retries)
+                transport = httpx.HTTPTransport(verify=self.verify, retries=self.retries)
             self._client = httpx.Client(
                 timeout=self.timeout,
-                verify=self.verify,
                 headers=self._headers,
                 transport=transport,
             )
@@ -395,7 +425,8 @@ class HnuUtilityClient(_EndpointMixin, BaseClient):
 
     def _get_payload(self, path: str, params: Mapping[str, Any]) -> Mapping[str, Any]:
         try:
-            response = self._client.get(self._url(path), params=dict(params))
+            with _redact_request_logs():
+                response = self._client.get(self._url(path), params=dict(params))
         except httpx.HTTPError as exc:
             raise self._network_error(exc) from exc
         return self._parse_response(response)
@@ -662,10 +693,9 @@ class AsyncHnuUtilityClient(_EndpointMixin, BaseClient):
             self._owns_client = False
         else:
             if transport is None:
-                transport = httpx.AsyncHTTPTransport(retries=self.retries)
+                transport = httpx.AsyncHTTPTransport(verify=self.verify, retries=self.retries)
             self._client = httpx.AsyncClient(
                 timeout=self.timeout,
-                verify=self.verify,
                 headers=self._headers,
                 transport=transport,
             )
@@ -686,7 +716,8 @@ class AsyncHnuUtilityClient(_EndpointMixin, BaseClient):
 
     async def _get_payload(self, path: str, params: Mapping[str, Any]) -> Mapping[str, Any]:
         try:
-            response = await self._client.get(self._url(path), params=dict(params))
+            with _redact_request_logs():
+                response = await self._client.get(self._url(path), params=dict(params))
         except httpx.HTTPError as exc:
             raise self._network_error(exc) from exc
         return self._parse_response(response)

@@ -227,8 +227,16 @@ def install_ca_cert():
     return store.returncode == 0
 
 
-def kill_mitmproxy():
-    subprocess.run(["taskkill", "/f", "/im", "mitmdump.exe"], capture_output=True)
+def stop_mitmproxy(process):
+    """结束并等待由本脚本启动的代理进程。"""
+    if process.poll() is not None:
+        return
+    process.terminate()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=5)
 
 
 def remove_file(path):
@@ -254,9 +262,6 @@ def proxy_flow():
         print("         pip install mitmproxy")
         return
 
-    kill_mitmproxy()
-    time.sleep(1)
-
     print("  [1/4] 安装代理证书...")
     try:
         consent = input("  是否将 mitmproxy 根证书安装到当前用户证书库（Root）？[y/N]: ").strip().lower()
@@ -270,88 +275,64 @@ def proxy_flow():
     else:
         print("  [跳过] 未安装证书（若之前已手动安装过，可继续）")
 
-    if os.path.exists(OUTPUT_FILE):
-        os.remove(OUTPUT_FILE)
-    with open(ADDON_FILE, "w", encoding="utf-8") as f:
-        f.write(ADDON_CODE_TEMPLATE.format(output_file=OUTPUT_FILE.replace("\\", "\\\\")))
-
-    print(f"  [2/4] 启动代理 (端口 {PROXY_PORT})...")
-    mitm = subprocess.Popen(
-        ["mitmdump", "-s", ADDON_FILE, "-p", str(PROXY_PORT), "--set", "block_global=false"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        creationflags=subprocess.CREATE_NO_WINDOW,
-    )
-    time.sleep(3)
-
-    if mitm.poll() is not None:
-        out = mitm.stdout.read() if mitm.stdout else ""
-        print(f"  [错误] mitmdump 启动失败: {out[:200]}")
-        kill_mitmproxy()
-        remove_file(ADDON_FILE)
-        return
-    print("  [✓] 代理已启动")
-
-    print("  [3/4] 设置系统代理...")
+    mitm = None
     captured_oid = None
     stop_event = threading.Event()
-    previous_proxy = {}
-    proxy_set = False
+    previous_proxy = None
 
-    def reader_thread():
+    def reader_thread(stdout):
         nonlocal captured_oid
         while not stop_event.is_set():
-            if mitm.stdout is None:
-                break
-            line = mitm.stdout.readline()
+            line = stdout.readline()
             if not line:
                 break
-            if "OPENID_CAPTURED:" in line:
-                captured = parse_capture_line(line)
-                if captured:
-                    captured_oid = captured
-                    stop_event.set()
-                    break
-
-    def cleanup():
-        stop_event.set()
-        if proxy_set:
-            try:
-                restore_proxy(previous_proxy)
-            except (ImportError, OSError):
-                try:
-                    set_proxy(False)
-                except (ImportError, OSError):
-                    print("  [警告] 系统代理恢复失败，请手动检查代理设置")
-        kill_mitmproxy()
-        remove_file(ADDON_FILE)
-        remove_file(OUTPUT_FILE)
+            captured = parse_capture_line(line)
+            if captured:
+                captured_oid = captured
+                stop_event.set()
+                break
 
     try:
+        if os.path.exists(OUTPUT_FILE):
+            os.remove(OUTPUT_FILE)
+        with open(ADDON_FILE, "w", encoding="utf-8") as f:
+            f.write(ADDON_CODE_TEMPLATE.format(output_file=OUTPUT_FILE.replace("\\", "\\\\")))
+
+        print(f"  [2/4] 启动代理 (端口 {PROXY_PORT})...")
+        mitm = subprocess.Popen(
+            ["mitmdump", "-s", ADDON_FILE, "-p", str(PROXY_PORT), "--set", "block_global=false"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        time.sleep(3)
+
+        if mitm.poll() is not None:
+            out = mitm.stdout.read() if mitm.stdout else ""
+            print(f"  [错误] mitmdump 启动失败: {out[:200]}")
+            return
+        print("  [✓] 代理已启动")
+
+        print("  [3/4] 设置系统代理...")
         try:
             previous_proxy = get_proxy_settings()
+            set_proxy(True, PROXY_PORT)
         except (ImportError, OSError):
-            previous_proxy = {}
-        proxy_set = True
-        set_proxy(True, PROXY_PORT)
-    except (ImportError, OSError):
-        print("  [错误] 设置系统代理失败，请检查权限后重试")
-        cleanup()
-        return
-    print("  [✓] 系统代理已设置")
+            print("  [错误] 设置系统代理失败，请检查权限后重试")
+            return
+        print("  [✓] 系统代理已设置")
 
-    print("\n  +-------------------------------------+")
-    print("  |  请打开微信，进入「海大售电」    |")
-    print("  |  小程序，等待自动检测...            |")
-    print(f"  |  超时时间: {PROXY_TIMEOUT_SECONDS} 秒     |")
-    print("  +-------------------------------------+\n")
+        print("\n  +-------------------------------------+")
+        print("  |  请打开微信，进入「海大售电」    |")
+        print("  |  小程序，等待自动检测...            |")
+        print(f"  |  超时时间: {PROXY_TIMEOUT_SECONDS} 秒     |")
+        print("  +-------------------------------------+\n")
 
-    reader = threading.Thread(target=reader_thread, daemon=True)
-    reader.start()
+        if mitm.stdout is not None:
+            threading.Thread(target=reader_thread, args=(mitm.stdout,), daemon=True).start()
 
-    start_time = time.time()
-    try:
+        start_time = time.time()
         while time.time() - start_time < PROXY_TIMEOUT_SECONDS:
             elapsed = int(time.time() - start_time)
             if elapsed > 0 and elapsed % 5 == 0:
@@ -371,12 +352,29 @@ def proxy_flow():
                 break
 
             time.sleep(1)
+    except OSError as exc:
+        print(f"  [错误] 代理运行失败：{exc}")
+        return
     except KeyboardInterrupt:
-        pass
+        return
     finally:
-        print()
-        print("  [4/4] 清理...")
-        cleanup()
+        print("\n  [4/4] 清理...")
+        stop_event.set()
+        if previous_proxy is not None:
+            try:
+                restore_proxy(previous_proxy)
+            except (ImportError, OSError):
+                try:
+                    set_proxy(False)
+                except (ImportError, OSError):
+                    print("  [警告] 系统代理恢复失败，请手动检查代理设置")
+        if mitm is not None:
+            try:
+                stop_mitmproxy(mitm)
+            except (OSError, subprocess.TimeoutExpired):
+                print("  [警告] 无法结束本次启动的代理进程")
+        remove_file(ADDON_FILE)
+        remove_file(OUTPUT_FILE)
 
     if captured_oid:
         name, error = verify_open_id(captured_oid)

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from hnu_utility.models import BuyOrder, NamedItem, User, WxUser, parse_list
+from hnu_utility.models import BuyOrder, ConsumeRecord, NamedItem, User, WxUser, parse_list
 
 
 def test_from_dict_tolerates_none():
@@ -32,3 +32,12 @@ def test_parse_list_skips_non_mappings():
     items = parse_list(NamedItem, [{"id": "1", "text": "a"}, None, "x"])
     assert [item.id for item in items] == ["1"]
     assert parse_list(NamedItem, None) == []
+
+
+def test_repr_hides_open_id():
+    test_open_id = "ofTEST_openid"
+    for model in (User, BuyOrder, ConsumeRecord):
+        result = model.from_dict({"openId": test_open_id})
+        assert result.open_id == test_open_id
+        assert test_open_id not in repr(result)
+    assert test_open_id not in repr(WxUser.from_dict({"user": {"openId": test_open_id}}))

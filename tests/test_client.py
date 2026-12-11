@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import inspect
 from typing import Any
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -61,6 +62,51 @@ def make_client(handler: Handler, **kwargs: Any) -> HnuUtilityClient:
 
 
 # ── 签名 ────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("verify", [True, False])
+def test_owned_transports_receive_tls_settings(monkeypatch: pytest.MonkeyPatch, verify: bool) -> None:
+    handler = Handler(ok())
+    sync_transport = Mock(return_value=httpx.MockTransport(handler))
+    async_transport = Mock(return_value=httpx.MockTransport(handler))
+    monkeypatch.setattr(httpx, "HTTPTransport", sync_transport)
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", async_transport)
+
+    with HnuUtilityClient(verify=verify, retries=3) as client:
+        assert client.get_schools() == []
+
+    async def query() -> None:
+        async with AsyncHnuUtilityClient(verify=verify, retries=3) as client:
+            assert await client.get_schools() == []
+
+    asyncio.run(query())
+    sync_transport.assert_called_once_with(verify=verify, retries=3)
+    async_transport.assert_called_once_with(verify=verify, retries=3)
+
+
+def test_httpx_request_logging_redacts_credentials(caplog: pytest.LogCaptureFixture) -> None:
+    test_open_id = "ofTEST_openid"
+    handler = Handler(ok())
+    caplog.set_level("INFO", logger="httpx")
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as shared_client:
+        with HnuUtilityClient(test_open_id, client=shared_client) as client:
+            client.raw_request("/test/sync", {"keep": "visible"}, signed=True)
+        shared_client.get("https://example.test/unrelated", params={"openId": "unrelated-value"})
+
+    async def query() -> None:
+        async with AsyncHnuUtilityClient(test_open_id, transport=httpx.MockTransport(handler)) as client:
+            await client.raw_request("/test/async", {"keep": "visible"}, signed=True)
+
+    asyncio.run(query())
+    hnu_queries = [request.url.params for request in handler.requests if request.url.params.get("keep") == "visible"]
+    assert len(hnu_queries) == 2
+    assert all(params.get("openId") == test_open_id and params.get("sign") for params in hnu_queries)
+
+    hnu_logs = [message for message in caplog.messages if "keep=visible" in message]
+    assert len(hnu_logs) == 2
+    assert all(test_open_id not in message and "sign=" not in message for message in hnu_logs)
+    assert any("/unrelated?openId=unrelated-value" in message for message in caplog.messages)
 
 
 def test_sign_matches_md5_formula() -> None:
@@ -167,6 +213,9 @@ def test_network_error_maps_to_hnu_network_error() -> None:
     with pytest.raises(HnuNetworkError) as excinfo:
         client.get_wx_user()
     assert excinfo.value.url is not None
+    assert httpx.URL(excinfo.value.url).path.endswith("/applet/getWxUser")
+    assert "openId" not in httpx.URL(excinfo.value.url).params
+    assert "sign" not in httpx.URL(excinfo.value.url).params
     assert "connection refused" in str(excinfo.value)
 
 
